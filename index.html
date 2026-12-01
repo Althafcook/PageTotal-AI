@@ -20,7 +20,7 @@
 <canvas id="small" class="hidden"></canvas>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 <script>
-(()=>{const $=id=>document.getElementById(id);let stream=null,active=false,raf=0,last=null,stableSince=0,motionSince=0,needFlip=false,processing=false,entries=[];
+(()=>{const $=id=>document.getElementById(id);let stream=null,active=false,raf=0,last=null,stableSince=0,motionFrames=0,flipPending=false,needFlip=false,processing=false,entries=[];
 try{entries=JSON.parse(localStorage.getItem('pt_flip_entries')||'[]')}catch(e){}
 function render(){let sum=entries.reduce((s,x)=>s+Number(x.amount),0);$('total').textContent='₹'+sum.toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});$('count').textContent=entries.length+' pages added';$('list').innerHTML=entries.length?'<table><thead><tr><th>#</th><th>Amount</th></tr></thead><tbody>'+entries.map((x,i)=>`<tr><td>${i+1}</td><td>₹${Number(x.amount).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}</td></tr>`).join('')+'</tbody></table>':'<p class="help">No amounts added yet.</p>';localStorage.setItem('pt_flip_entries',JSON.stringify(entries))}
 function status(t){$('status').textContent=t}function ostatus(t){$('ocrStatus').textContent=t}
@@ -28,7 +28,30 @@ async function start(){try{stream=await navigator.mediaDevices.getUserMedia({aud
 function stop(){active=false;cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;$('video').srcObject=null;$('videoBox').classList.add('hidden');$('start').classList.remove('hidden');$('stop').classList.add('hidden');status('Camera stopped.')}
 function frame(){let v=$('video'),c=$('small');if(!v.videoWidth)return null;c.width=160;c.height=120;let x=c.getContext('2d',{willReadFrequently:true});x.drawImage(v,0,0,c.width,c.height);return x.getImageData(0,0,c.width,c.height).data}
 function diff(a,b){if(!a||!b)return 999;let sum=0,n=0;for(let i=0;i<a.length;i+=16){sum+=Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]);n+=3}return sum/n}
-function loop(){if(!active)return;let now=performance.now(),f=frame();if(f){let d=diff(last,f);last=f;if(d>19){motionSince=now;stableSince=now;if(needFlip&&!processing)status('Page movement detected. Waiting for the new page to settle…')}else if(now-stableSince>700&&!processing){if(!needFlip){scanAmount();}else if(motionSince&&now-motionSince>700){needFlip=false;scanAmount();}}if(d>19)stableSince=now;}raf=requestAnimationFrame(loop)}
+function loop(){
+ if(!active)return;
+ let now=performance.now(),f=frame();
+ if(f){
+  let d=diff(last,f);last=f;
+  if(d>24){
+   motionFrames++;stableSince=now;
+   if(needFlip&&motionFrames>=6&&!flipPending){
+    flipPending=true;
+    status('Page flip detected. Keep the new page still…');
+   }
+  }else{
+   motionFrames=0;
+   if(now-stableSince>1000&&!processing){
+    if(!needFlip)scanAmount();
+    else if(flipPending){
+     flipPending=false;needFlip=false;
+     scanAmount();
+    }
+   }
+  }
+ }
+ raf=requestAnimationFrame(loop)
+}
 let ocrWorker=null,ocrWorkerPromise=null;
 async function getOCRWorker(){
  if(ocrWorker)return ocrWorker;
@@ -46,7 +69,7 @@ async function getOCRWorker(){
 }
 async function scanAmount(){
  if(processing||!active)return;
- processing=true;needFlip=true;status('Page stable. Preparing OCR…');ostatus('Starting OCR…');$('confirm').disabled=true;
+ processing=true;needFlip=true;flipPending=false;status('Page stable. Preparing OCR…');ostatus('Starting OCR…');$('amount').value='';$('amount').disabled=true;$('confirm').disabled=true;
  let timeoutId=null;
  try{
   let v=$('video'),c=document.createElement('canvas'),ctx=c.getContext('2d');
@@ -70,16 +93,18 @@ async function scanAmount(){
   let nums=txt.match(/\d[\d,]*(?:\.\d{1,2})?/g)||[];
   let guess=nums.sort((a,b)=>b.replace(/[,.]/g,'').length-a.replace(/[,.]/g,'').length)[0];
   $('amount').value=guess?guess.replace(/,/g,''):'';
+  $('amount').disabled=false;
   $('confirm').disabled=!guess;
   ostatus(guess?'OCR suggestion: '+$('amount').value+'. Verify, then confirm.':'OCR completed, but no amount was clear. Type it manually.');
   status('Amount scan finished. Verify the amount before adding.');
  }catch(e){
   clearTimeout(timeoutId);
   ostatus('OCR stopped: '+(e.message||e));
+  $('amount').disabled=false;
   $('confirm').disabled=false;
   status('Automatic reading did not finish. You can type the amount manually.');
   if(/timed out/i.test(e.message||'')){try{if(ocrWorker)await ocrWorker.terminate()}catch(_){}ocrWorker=null;ocrWorkerPromise=null}
- }finally{processing=false}
+ }finally{$('amount').disabled=false;processing=false}
 }
-$('start').onclick=start;$('stop').onclick=stop;$('confirm').onclick=()=>{let val=Number($('amount').value);if($('amount').value.trim()===''||!Number.isFinite(val)||val<0){ostatus('Enter a valid amount.');return}entries.push({amount:val,time:new Date().toISOString()});render();$('amount').value='';$('confirm').disabled=true;needFlip=true;motionSince=0;status('Added. Now flip the page; the next scan waits for movement and a stable page.');ostatus('Amount added. Waiting for page flip.')};$('retry').onclick=()=>{if(active){needFlip=false;last=null;stableSince=performance.now();status('Retry armed. Hold the amount area steady.')}};$('undo').onclick=()=>{entries.pop();render()};$('export').onclick=()=>{let csv='Page,Amount,Time\r\n'+entries.map((x,i)=>`${i+1},${x.amount},${x.time}`).join('\r\n');let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv'}));a.download='PageTotalAI.csv';a.click()};$('amount').addEventListener('input',()=>$('confirm').disabled=$('amount').value.trim()==='');render()})();
+$('start').onclick=start;$('stop').onclick=stop;$('confirm').onclick=()=>{let val=Number($('amount').value);if($('amount').value.trim()===''||!Number.isFinite(val)||val<0){ostatus('Enter a valid amount.');return}entries.push({amount:val,time:new Date().toISOString()});render();$('amount').value='';$('confirm').disabled=true;needFlip=true;flipPending=false;motionFrames=0;status('Added. Turn the page clearly; the app waits for sustained movement and then a stable page.');ostatus('Amount added. Waiting for page flip.')};$('retry').onclick=()=>{if(active){needFlip=false;last=null;stableSince=performance.now();status('Retry armed. Hold the amount area steady.')}};$('undo').onclick=()=>{entries.pop();render()};$('export').onclick=()=>{let csv='Page,Amount,Time\r\n'+entries.map((x,i)=>`${i+1},${x.amount},${x.time}`).join('\r\n');let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv'}));a.download='PageTotalAI.csv';a.click()};$('amount').addEventListener('input',()=>$('confirm').disabled=$('amount').value.trim()==='');render()})();
 </script></body></html>
