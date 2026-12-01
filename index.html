@@ -29,6 +29,57 @@ function stop(){active=false;cancelAnimationFrame(raf);if(stream)stream.getTrack
 function frame(){let v=$('video'),c=$('small');if(!v.videoWidth)return null;c.width=160;c.height=120;let x=c.getContext('2d',{willReadFrequently:true});x.drawImage(v,0,0,c.width,c.height);return x.getImageData(0,0,c.width,c.height).data}
 function diff(a,b){if(!a||!b)return 999;let sum=0,n=0;for(let i=0;i<a.length;i+=16){sum+=Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]);n+=3}return sum/n}
 function loop(){if(!active)return;let now=performance.now(),f=frame();if(f){let d=diff(last,f);last=f;if(d>19){motionSince=now;stableSince=now;if(needFlip&&!processing)status('Page movement detected. Waiting for the new page to settle…')}else if(now-stableSince>700&&!processing){if(!needFlip){scanAmount();}else if(motionSince&&now-motionSince>700){needFlip=false;scanAmount();}}if(d>19)stableSince=now;}raf=requestAnimationFrame(loop)}
-async function scanAmount(){if(processing||!active)return;processing=true;needFlip=true;status('Page stable. Reading the amount area…');ostatus('OCR running…');$('confirm').disabled=true;try{let v=$('video'),c=document.createElement('canvas'),ctx=c.getContext('2d');let w=v.videoWidth,h=v.videoHeight;c.width=Math.round(w*.30*2);c.height=Math.round(h*.18*2);ctx.drawImage(v,w*.62,h*.55,w*.30,h*.18,0,0,c.width,c.height);if(!window.Tesseract)throw Error('OCR library not loaded');let r=await Tesseract.recognize(c,'eng',{logger:m=>{if(m.status==='recognizing text')ostatus('OCR progress '+Math.round((m.progress||0)*100)+'%')}});let txt=r.data.text||'';let nums=txt.match(/\d[\d,]*(?:\.\d{1,2})?/g)||[];let guess=nums.sort((a,b)=>b.replace(/[,.]/g,'').length-a.replace(/[,.]/g,'').length)[0];$('amount').value=guess?guess.replace(/,/g,''):'';$('confirm').disabled=!guess;ostatus(guess?'OCR suggestion: '+$('amount').value+'. Verify, then confirm.':'Could not read clearly. Type amount manually, then confirm.');status('Amount captured for this page. Confirm it, then flip to the next page.')}catch(e){ostatus('OCR issue: '+e.message+'. Enter amount manually.');$('confirm').disabled=false;status('Could not read automatically. Manual amount entry is available.')}finally{processing=false}}
+let ocrWorker=null,ocrWorkerPromise=null;
+async function getOCRWorker(){
+ if(ocrWorker)return ocrWorker;
+ if(!window.Tesseract)throw Error('OCR JavaScript library did not load. Check internet connection and reload.');
+ if(!ocrWorkerPromise){
+  ocrWorkerPromise=Tesseract.createWorker('eng',1,{logger:m=>{
+   if(m.status==='loading tesseract core')ostatus('Loading OCR engine…');
+   else if(m.status==='loading language traineddata')ostatus('Downloading English handwriting/text model…');
+   else if(m.status==='initializing api')ostatus('Starting OCR engine…');
+   else if(m.status==='recognizing text')ostatus('Reading amount: '+Math.round((m.progress||0)*100)+'%');
+  }});
+ }
+ try{ocrWorker=await ocrWorkerPromise;return ocrWorker}
+ catch(e){ocrWorkerPromise=null;ocrWorker=null;throw e}
+}
+async function scanAmount(){
+ if(processing||!active)return;
+ processing=true;needFlip=true;status('Page stable. Preparing OCR…');ostatus('Starting OCR…');$('confirm').disabled=true;
+ let timeoutId=null;
+ try{
+  let v=$('video'),c=document.createElement('canvas'),ctx=c.getContext('2d');
+  let w=v.videoWidth,h=v.videoHeight;
+  if(!w||!h)throw Error('Camera frame is not ready. Hold the page and retry.');
+  // Keep a generous crop around the TOTAL row for this prototype.
+  c.width=Math.round(w*.30*2);c.height=Math.round(h*.18*2);
+  ctx.drawImage(v,w*.62,h*.55,w*.30,h*.18,0,0,c.width,c.height);
+  let worker=await Promise.race([
+   getOCRWorker(),
+   new Promise((_,reject)=>timeoutId=setTimeout(()=>reject(Error('OCR engine setup timed out after 30 seconds. Check mobile internet, then reload the page.')),30000))
+  ]);
+  clearTimeout(timeoutId);timeoutId=null;
+  ostatus('OCR engine ready. Reading amount…');
+  let r=await Promise.race([
+   worker.recognize(c),
+   new Promise((_,reject)=>timeoutId=setTimeout(()=>reject(Error('OCR recognition timed out after 30 seconds. Tap RETRY CURRENT PAGE.')),30000))
+  ]);
+  clearTimeout(timeoutId);timeoutId=null;
+  let txt=r.data.text||'';
+  let nums=txt.match(/\d[\d,]*(?:\.\d{1,2})?/g)||[];
+  let guess=nums.sort((a,b)=>b.replace(/[,.]/g,'').length-a.replace(/[,.]/g,'').length)[0];
+  $('amount').value=guess?guess.replace(/,/g,''):'';
+  $('confirm').disabled=!guess;
+  ostatus(guess?'OCR suggestion: '+$('amount').value+'. Verify, then confirm.':'OCR completed, but no amount was clear. Type it manually.');
+  status('Amount scan finished. Verify the amount before adding.');
+ }catch(e){
+  clearTimeout(timeoutId);
+  ostatus('OCR stopped: '+(e.message||e));
+  $('confirm').disabled=false;
+  status('Automatic reading did not finish. You can type the amount manually.');
+  if(/timed out/i.test(e.message||'')){try{if(ocrWorker)await ocrWorker.terminate()}catch(_){}ocrWorker=null;ocrWorkerPromise=null}
+ }finally{processing=false}
+}
 $('start').onclick=start;$('stop').onclick=stop;$('confirm').onclick=()=>{let val=Number($('amount').value);if($('amount').value.trim()===''||!Number.isFinite(val)||val<0){ostatus('Enter a valid amount.');return}entries.push({amount:val,time:new Date().toISOString()});render();$('amount').value='';$('confirm').disabled=true;needFlip=true;motionSince=0;status('Added. Now flip the page; the next scan waits for movement and a stable page.');ostatus('Amount added. Waiting for page flip.')};$('retry').onclick=()=>{if(active){needFlip=false;last=null;stableSince=performance.now();status('Retry armed. Hold the amount area steady.')}};$('undo').onclick=()=>{entries.pop();render()};$('export').onclick=()=>{let csv='Page,Amount,Time\r\n'+entries.map((x,i)=>`${i+1},${x.amount},${x.time}`).join('\r\n');let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+csv],{type:'text/csv'}));a.download='PageTotalAI.csv';a.click()};$('amount').addEventListener('input',()=>$('confirm').disabled=$('amount').value.trim()==='');render()})();
 </script></body></html>
